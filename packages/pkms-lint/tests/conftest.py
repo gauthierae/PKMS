@@ -132,3 +132,81 @@ def bare_vault(tmp_path: Path) -> Path:
     _write(root, "four.md", "---\nid: K-0001\ntype: note\n---\n\nSecond K-0001.\n")
     _assert_vault(root, {"one.md", "two.md", "three.md", "four.md"})
     return root
+
+
+# --- Sprint 13: notices -------------------------------------------------------
+# New fixtures, never plain_vault: three plain_vault tests assert exact counts.
+
+BLOCK_UUID = "0195f2a1-4b3c-7d8e-9f01-23456789abcd"
+FENCED_UUID = "0195f2a1-0000-7d8e-9f01-23456789abcd"
+
+
+def _case_insensitive_fs(tmp_path: Path) -> bool:
+    probe = tmp_path / "CaseProbe"
+    probe.write_text("", encoding="utf-8")
+    try:
+        return (tmp_path / "caseprobe").exists()
+    finally:
+        probe.unlink()
+
+
+@pytest.fixture
+def case_vault(tmp_path: Path) -> Path:
+    """One target that differs from its file only in case."""
+    root = tmp_path / "case"
+    _write(root, "notes/index.md", "See [[archive]].\n")
+    _write(root, "notes/Archive.md", "The archive.\n")
+    _assert_vault(root, {"notes/index.md", "notes/Archive.md"})
+    return root
+
+
+@pytest.fixture
+def twin_vault(tmp_path: Path) -> Path:
+    """Two files whose names differ only in case. A case-sensitive FS keeps both."""
+    if _case_insensitive_fs(tmp_path):
+        pytest.skip("the file system ignores case, so Archive.md and archive.md are one file")
+    root = tmp_path / "twin"
+    _write(root, "notes/index.md", "See [[Archive]].\n")
+    _write(root, "notes/Archive.md", "The archive.\n")
+    _write(root, "notes/archive.md", "A second file, lowercase.\n")
+    _assert_vault(root, {"notes/index.md", "notes/Archive.md", "notes/archive.md"})
+    return root
+
+
+@pytest.fixture
+def case_ambiguous_vault(tmp_path: Path) -> Path:
+    """A case-only target with two candidates. Neither matches with its case."""
+    root = tmp_path / "caseamb"
+    _write(root, "notes/index.md", "See [[archive]].\n")
+    _write(root, "notes/Archive.md", "One archive.\n")
+    _write(root, "notes/old/Archive.md", "Another archive.\n")
+    _assert_vault(root, {"notes/index.md", "notes/Archive.md", "notes/old/Archive.md"})
+    return root
+
+
+@pytest.fixture
+def fold_vault(tmp_path: Path) -> Path:
+    """A broken target that differs from its near name in case and by one letter."""
+    root = tmp_path / "fold"
+    # Case-folded, "ghost note" is at distance 1 from "ghost notes". With case,
+    # "GHOST NOTE" is at distance 9, above the threshold max(3, 10 // 2) = 5.
+    # Thus only a case-folded suggestion engine finds the near name.
+    _write(root, "notes/index.md", "See [[GHOST NOTE]].\n")
+    _write(root, "notes/Ghost notes.md", "The near name.\n")
+    _assert_vault(root, {"notes/index.md", "notes/Ghost notes.md"})
+    return root
+
+
+@pytest.fixture
+def logseq_vault(tmp_path: Path) -> Path:
+    """One live block reference and one inside a fenced block."""
+    root = tmp_path / "logseq"
+    _write(root, "notes/logseq-style.md", (
+        f"Ref (({BLOCK_UUID})) here.\n"
+        "\n"
+        "```\n"
+        f"(({FENCED_UUID}))\n"
+        "```\n"
+    ))
+    _assert_vault(root, {"notes/logseq-style.md"})
+    return root

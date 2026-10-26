@@ -26,6 +26,9 @@ INLINE_CODE  = re.compile(r'`[^`\n]+`')
 OBS_COMMENT  = re.compile(r'%%.*?%%', re.DOTALL)
 HTML_COMMENT = re.compile(r'<!--.*?-->', re.DOTALL)
 WIKILINK     = re.compile(r'(!?)\[\[([^\[\]]+)\]\]')
+# A Logseq block reference. It is detected and never resolved: no product in
+# the suite models a block as an addressable unit.
+BLOCK_REF    = re.compile(r'\(\(([0-9a-fA-F-]{20,})\)\)')
 # A real extension, not any dot in a name. PurePosixPath("v1.2 notes").suffix
 # is ".2 notes", which would skip a note as if it were an asset.
 ASSET_EXT    = re.compile(r'\.[A-Za-z0-9]{1,5}$')
@@ -37,6 +40,11 @@ UNKNOWN_ID         = "UNKNOWN_ID"
 UNDEFINED_REF      = "UNDEFINED_REF"
 BROKEN_WIKILINK    = "BROKEN_WIKILINK"
 AMBIGUOUS_WIKILINK = "AMBIGUOUS_WIKILINK"
+
+# Notices are informational. They never enter findings[] or counts, and they
+# never change the exit code. README § Exit codes is a shipped contract.
+CASE_MISMATCH      = "CASE_MISMATCH"
+UNSUPPORTED_SYNTAX = "UNSUPPORTED_SYNTAX"
 
 
 @dataclass
@@ -51,6 +59,17 @@ class Issue:
     candidates: list[str] = field(default_factory=list)
     suggestions: list[str] = field(default_factory=list)
     embed: bool = False
+
+
+@dataclass
+class Notice:
+    """Informational output. Never a finding, never part of the exit code."""
+    kind: str
+    key: str
+    file: Path
+    line: int
+    candidates: list[str] = field(default_factory=list)
+    detail: str | None = None
 
 
 def strip_non_parseable(text: str) -> str:
@@ -172,8 +191,14 @@ def scan_file(file: Path, vault: Path, manifest: dict[str, str]) -> list[Issue]:
 
 
 def _stem(rel: str) -> str:
+    """Case-preserving. The resolution match: Archive.md and archive.md are two files."""
     name = rel.rsplit("/", 1)[-1]
-    return (name[:-3] if name.endswith(".md") else name).lower()
+    return name[:-3] if name.endswith(".md") else name
+
+
+def _stem_fold(rel: str) -> str:
+    """Case-folded. The suggestion engine and the case-only notice use it."""
+    return _stem(rel).lower()
 
 
 def _escapes_vault(target: str) -> bool:
@@ -198,13 +223,13 @@ def _edit_distance(a: str, b: str) -> int:
 
 
 def suggest_names(target: str, rel_paths: list[str], limit: int = 3) -> list[str]:
-    stem = _stem(target)
+    stem = _stem_fold(target)
     if not stem:
         return []
     threshold = max(3, len(stem) // 2)
     scored = []
     for rel in rel_paths:
-        candidate = _stem(rel)
+        candidate = _stem_fold(rel)
         # The distance cannot fall under the threshold when the lengths differ
         # by more than it, so skip the O(n*m) comparison entirely.
         if abs(len(candidate) - len(stem)) > threshold:
@@ -216,13 +241,16 @@ def suggest_names(target: str, rel_paths: list[str], limit: int = 3) -> list[str
     return [rel for _, rel in scored[:limit]]
 
 
-def scan_wikilinks(file: Path, vault: Path, rel_paths: list[str]) -> tuple[list[Issue], int]:
+def scan_wikilinks(
+    file: Path, vault: Path, rel_paths: list[str]
+) -> tuple[list[Issue], list[Notice], int]:
     try:
         text = file.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return [], 0
+        return [], [], 0
     masked = strip_non_parseable(text)
     issues: list[Issue] = []
+    notices: list[Notice] = []
     assets_skipped = 0
     for match in WIKILINK.finditer(masked):
         embed = match.group(1) == "!"
@@ -244,17 +272,44 @@ def scan_wikilinks(file: Path, vault: Path, rel_paths: list[str]) -> tuple[list[
         exact = [r for r in rel_paths if (r[:-3] if r.endswith(".md") else r) == normalized]
         if exact:
             continue
+        # Case-sensitive: a case-sensitive resolver never confuses two files
+        # whose names differ only in case (D-INTEROP-004).
         matches = sorted(r for r in rel_paths if _stem(r) == _stem(normalized))
         if len(matches) == 1:
             continue
         if matches:
             issues.append(Issue(AMBIGUOUS_WIKILINK, target, file, None, None,
                                 kind="wikilink", line=line, candidates=matches, embed=embed))
+            continue
+        folded = sorted(r for r in rel_paths if _stem_fold(r) == _stem_fold(normalized))
+        if len(folded) == 1:
+            # One file differs only in case. The notice replaces the finding;
+            # both together would raise the exit code through the back door.
+            notices.append(Notice(CASE_MISMATCH, target, file, line, candidates=folded))
+        elif folded:
+            # A case-insensitive resolver has two or more candidates. That
+            # ambiguity is real: surface every candidate, never guess.
+            issues.append(Issue(AMBIGUOUS_WIKILINK, target, file, None, None,
+                                kind="wikilink", line=line, candidates=folded, embed=embed))
         else:
             issues.append(Issue(BROKEN_WIKILINK, target, file, None, None,
                                 kind="wikilink", line=line,
                                 suggestions=suggest_names(normalized, rel_paths), embed=embed))
-    return issues, assets_skipped
+    return issues, notices, assets_skipped
+
+
+def scan_block_refs(file: Path, vault: Path) -> list[Notice]:
+    """Detect Logseq ((uuid)) block references. Resolve nothing."""
+    try:
+        text = file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return []
+    # The wikilink mask: a ((uuid)) in a code span is documentation.
+    masked = strip_non_parseable(text)
+    return [
+        Notice(UNSUPPORTED_SYNTAX, m.group(1), file, text[: m.start()].count("\n") + 1)
+        for m in BLOCK_REF.finditer(masked)
+    ]
 
 
 def _apply_fixes(issues: list[Issue], text: str) -> str:
@@ -289,7 +344,7 @@ def _atomic_write(file: Path, text: str) -> None:
         raise
 
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 
 app = typer.Typer(help="Find broken links in a Markdown vault.")
 
@@ -350,15 +405,21 @@ def main(
 
     rel_paths = [f.relative_to(vault).as_posix() for f in md_files]
     all_issues: list[Issue] = []
+    all_notices: list[Notice] = []
     assets_skipped = 0
     for f in md_files:
         all_issues.extend(scan_file(f, vault, mdata))
-        wiki, skipped_here = scan_wikilinks(f, vault, rel_paths)
+        wiki, wiki_notices, skipped_here = scan_wikilinks(f, vault, rel_paths)
         all_issues.extend(wiki)
+        all_notices.extend(wiki_notices)
+        all_notices.extend(scan_block_refs(f, vault))
         assets_skipped += skipped_here
 
     all_issues.sort(key=lambda i: (
         i.file.relative_to(vault).as_posix(), i.line or 0, i.failure, i.key
+    ))
+    all_notices.sort(key=lambda n: (
+        n.file.relative_to(vault).as_posix(), n.line, n.kind, n.key
     ))
     by_file: dict[Path, list[Issue]] = {}
     for issue in all_issues:
@@ -414,6 +475,17 @@ def main(
             "duplicate_ids": stats.duplicates,
             "counts": counts,
             "findings": findings,
+            "notices": [
+                {
+                    "notice": n.kind,
+                    "file": n.file.relative_to(vault).as_posix(),
+                    "line": n.line,
+                    "key": n.key,
+                    "candidates": n.candidates,
+                    "detail": n.detail,
+                }
+                for n in all_notices
+            ],
         }, indent=2))
     else:
         if by_file:
@@ -465,10 +537,36 @@ def main(
                 f"{assets_skipped} asset embeds not checked "
                 f"(pkms-lint indexes Markdown only)."
             )
+        _report_notices(all_notices, vault)
         _report_id_stats(stats, show_duplicates)
 
+    # The exit code reads findings alone. Never add all_notices here:
+    # a notice that fails a CI job breaks the README § Exit codes contract.
     if all_issues:
         raise typer.Exit(1)
+
+
+def _report_notices(notices: list[Notice], vault: Path) -> None:
+    if not notices:
+        return
+    typer.echo("")
+    typer.echo("Notices (informational — these never change the exit code):")
+    current = None
+    for n in notices:
+        rel = n.file.relative_to(vault).as_posix()
+        if rel != current:
+            typer.echo(f"  {rel}")
+            current = rel
+        if n.kind == CASE_MISMATCH:
+            typer.echo(
+                f"    {n.line}  CASE_MISMATCH        {n.key}"
+                f"  differs only in case from: {', '.join(n.candidates)}"
+            )
+        else:
+            typer.echo(
+                f"    {n.line}  UNSUPPORTED_SYNTAX   (({n.key}))"
+                f"  Logseq block reference — detected, not resolved"
+            )
 
 
 def _report_id_stats(stats: IdStats, show_duplicates: bool) -> None:

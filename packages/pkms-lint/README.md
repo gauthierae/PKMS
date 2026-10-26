@@ -32,7 +32,7 @@ pkms-lint ~/my-vault --fix --dry-run # show the repairs, write nothing
 Example output:
 
 ```
-pkms-lint 0.3.2 — 5 files — index: built by scan (no .pkms-index.json)
+pkms-lint 0.4.0 — 5 files — index: built by scan (no .pkms-index.json)
 
 notes/index.md
   2  BROKEN_WIKILINK      Ghost note  did you mean: notes/Ghost notes.md
@@ -80,6 +80,28 @@ A vault with no ids at all works. The report ends with up to three count lines t
 These are **counts, not problems**. They never change the exit code. Most Markdown vaults have no ids
 and that is fine — the wikilink checks do not need them. Add `--show-duplicates` to name each duplicate.
 
+## Notices
+
+Two conditions are not problems, but you must know about them. `pkms-lint` reports each one as a notice
+below the summary:
+
+```
+Notices (informational — these never change the exit code):
+  notes/index.md
+    1  CASE_MISMATCH        archive  differs only in case from: notes/Archive.md
+    4  UNSUPPORTED_SYNTAX   ((0195f2a1-4b3c-7d8e-9f01-23456789abcd))  Logseq block reference — detected, not resolved
+```
+
+| Notice | Meaning |
+|---|---|
+| `CASE_MISMATCH` | The target matches no file with its case, but one file matches when case is ignored. A case-insensitive tool (Obsidian, macOS) opens it. A case-sensitive reader does not resolve this link. |
+| `UNSUPPORTED_SYNTAX` | A Logseq block reference `((uuid))`. It addresses a block inside a note, and `pkms-lint` does not model blocks. |
+
+Notices are **not findings**. They never enter `findings` or `counts`, and they never change the exit code.
+A target that matches two or more files when case is ignored is still an `AMBIGUOUS_WIKILINK`. The match
+is case-sensitive, so `Archive.md` and `archive.md` are two different files, and `[[Archive]]` resolves to
+the first one only.
+
 ## What it does not do
 
 - **It never repairs a wikilink.** `--fix` touches `STALE_PATH` and `MISSING_DEF` only.
@@ -90,7 +112,8 @@ and that is fine — the wikilink checks do not need them. Add `--show-duplicate
 - **It does not score your vault.** No orphan detection, no staleness, no connectivity score.
 - **It reads YAML frontmatter only.** Logseq writes properties as `id:: <uuid>` in the first block
   rather than in a `---` block, so a Logseq note counts under "no frontmatter block". That affects the
-  count lines only; it never produces a finding.
+  count lines only; it never produces a finding. A Logseq block reference, `((uuid))`, is detected and
+  reported as an `UNSUPPORTED_SYNTAX` notice. It is never resolved.
 
 ## Exit codes
 
@@ -100,7 +123,8 @@ and that is fine — the wikilink checks do not need them. Add `--show-duplicate
 | 1 | The run completed and reported at least one finding |
 | 2 | Usage error: the vault is not a directory, or an explicit `--manifest` path does not exist |
 
-Exit 1 on findings makes the tool usable in a pre-commit hook or a CI job.
+Exit 1 on findings makes the tool usable in a pre-commit hook or a CI job. A notice never changes the
+exit code. A run with notices and no findings exits 0.
 
 ## JSON output
 
@@ -109,7 +133,7 @@ Exit 1 on findings makes the tool usable in a pre-commit hook or a CI job.
 ```json
 {
   "tool": "pkms-lint",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "schema": 1,
   "vault": "/home/you/my-vault",
   "manifest_source": "scan",
@@ -133,6 +157,16 @@ Exit 1 on findings makes the tool usable in a pre-commit hook or a CI job.
       "embed": false,
       "fixed": false
     }
+  ],
+  "notices": [
+    {
+      "notice": "CASE_MISMATCH",
+      "file": "notes/index.md",
+      "line": 4,
+      "key": "archive",
+      "candidates": ["notes/Archive.md"],
+      "detail": null
+    }
   ]
 }
 ```
@@ -140,6 +174,10 @@ Exit 1 on findings makes the tool usable in a pre-commit hook or a CI job.
 `schema` is an integer. It rises whenever a change to `findings` would break a reader that worked
 before, so you can pin against it. Every finding carries all eleven keys; the ones a given failure does
 not use are `null` or `[]`. Every path is relative to the vault and uses `/` on every platform.
+
+`notices` is always present. It is `[]` when the run has no notice. Each notice carries six keys:
+`notice`, `file`, `line`, `key`, `candidates` and `detail`. `detail` is always `null` in this release.
+Version 0.4.0 added the `notices` key and kept `schema: 1`, because no existing key changed.
 
 ## Skipped folders
 
