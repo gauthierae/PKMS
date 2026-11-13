@@ -1,0 +1,26 @@
+# Dependabot updates for pkms-lint.
+# The repo has no lockfile, so the "pip" ecosystem reads the
+# PEP 621 dependencies in packages/pkms-lint/pyproject.toml.
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/packages/pkms-lint"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      python-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      actions-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"

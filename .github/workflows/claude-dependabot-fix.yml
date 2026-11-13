@@ -1,0 +1,102 @@
+# When a Dependabot pull request breaks the tests, ask Claude to fix the code.
+#
+# Flow:
+#   1. Run the tests on the Dependabot branch.
+#   2. If they pass, stop. Nothing to do.
+#   3. If they fail, give the test output to Claude. Claude can only read and edit files.
+#   4. Run the tests again. Push the fix to the same branch only if the tests now pass.
+#
+# Secret: ANTHROPIC_API_KEY must be a Dependabot secret
+# (Settings > Secrets and variables > Dependabot). A workflow that Dependabot starts
+# cannot read the normal Actions secrets.
+#
+# Note: a push made with GITHUB_TOKEN does not start a new workflow run.
+# The "tests" check on the pull request stays red until a person runs it again.
+
+name: claude-dependabot-fix
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claude-dependabot-fix-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  fix:
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write        # push the fix to the Dependabot branch
+      pull-requests: write   # let the action comment on the pull request
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install pkms-lint with test dependencies
+        working-directory: packages/pkms-lint
+        run: python -m pip install ".[dev]"
+
+      - name: Run the tests
+        id: first_run
+        working-directory: packages/pkms-lint
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          python -m pytest -q tests 2>&1 | tee "$RUNNER_TEMP/pytest.log"
+
+      - name: Ask Claude to fix the code
+        if: steps.first_run.outcome == 'failure'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          allowed_bots: "dependabot[bot]"
+          claude_args: |
+            --permission-mode acceptEdits
+            --allowedTools Read,Edit,Write,Glob,Grep
+            --max-turns 30
+          prompt: |
+            This pull request from Dependabot updates a dependency of pkms-lint.
+            After the update, the tests fail. The test output is in the file
+            ${{ runner.temp }}/pytest.log.
+
+            Do these steps:
+            1. Read the test output and find the cause.
+            2. Change the code in packages/pkms-lint/ so that the tests pass
+               with the new dependency version.
+            3. Do not change the dependency version back.
+            4. Do not remove, skip or weaken a test.
+            5. Do not commit and do not push. The workflow does this after it runs the tests again.
+
+      - name: Run the tests again
+        if: steps.first_run.outcome == 'failure'
+        working-directory: packages/pkms-lint
+        run: |
+          python -m pip install ".[dev]"
+          python -m pytest -q tests
+
+      - name: Push the fix to the pull request branch
+        if: steps.first_run.outcome == 'failure'
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Claude made no change. Nothing to push."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Fix code for the dependency update (Claude)"
+          git push origin "HEAD:${HEAD_REF}"
