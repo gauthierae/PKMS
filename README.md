@@ -1,14 +1,15 @@
 # PKMS Modules
 
-Small command-line tools for Markdown vaults. Each tool installs on its own and runs on your machine.
+Small command-line tools for Markdown vaults. Each tool runs on your machine.
 
 ---
 
 ## Status
 
-**One module is released: [`pkms-lint`](https://pypi.org/project/pkms-lint/).** Install it with
-`pipx install pkms-lint`, or `uv tool install pkms-lint`. The source lives at
-[`packages/pkms-lint/`](packages/pkms-lint/); PyPI shows the current version.
+**Two modules are released: [`pkms-lint`](https://pypi.org/project/pkms-lint/) and
+[`pkms-ids`](https://pypi.org/project/pkms-ids/).** The source lives at
+[`packages/pkms-lint/`](packages/pkms-lint/) and [`packages/pkms-ids/`](packages/pkms-ids/); PyPI shows
+the current versions.
 
 This repo held **PKMS v1**, a TypeScript MCP server. That project stopped on 2026-05-30. I took the
 code off this branch. It stays in the git history if you want to look.
@@ -24,7 +25,9 @@ Modules with the `pkms-` prefix. Each module:
 
 - does one job
 - works on a plain Markdown vault
-- installs on its own — no other module required
+- installs with one command, `pipx install --include-deps pkms-ids`. `pkms-ids` brings `pkms-lint` with
+  it, because both tools read your vault with the same file rule. `--include-deps` also gives you the
+  `pkms-lint` command.
 - runs on your machine and sends nothing anywhere
 
 ### First module — `pkms-lint`
@@ -45,6 +48,25 @@ pkms-lint ~/my-vault
 
 It needs no index file, no plugin, and no configuration. Full documentation:
 [`packages/pkms-lint/README.md`](packages/pkms-lint/README.md).
+
+### Second module — `pkms-ids`
+
+It adds one line, `id: <ULID>`, to the frontmatter of every note of a vault. A stable id lets a link
+survive a rename or a move.
+
+- **First run:** it asks for the folder of your notes, shows a count, asks `y/N`, stamps and reports.
+- **`pkms-ids --undo`** removes only the lines that the tool wrote, from a record kept in the vault.
+  The risk: links and tools that use the ids stop working. The undo counts those links before it asks.
+- **Foreign vaults:** an `id:` that another tool wrote is never changed. Obsidian, Foam and Dendron
+  vaults are supported. A Logseq graph is not stamped in 0.1.0: Logseq reads a page `id` as a block
+  UUID.
+
+```sh
+pipx install --include-deps pkms-ids
+pkms-ids
+```
+
+Full documentation: [`packages/pkms-ids/README.md`](packages/pkms-ids/README.md).
 
 ---
 

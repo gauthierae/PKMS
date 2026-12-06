@@ -4,10 +4,12 @@ import json
 import os
 import posixpath
 import re
+import secrets
+import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import typer
 
@@ -16,8 +18,13 @@ DEFINITION   = re.compile(
     r'^\[([^\]]+)\]:\s+(?:<([^>]+)>|(\S+))(?:\s+"([^"]*)")?',
     re.MULTILINE,
 )
-FRONTMATTER  = re.compile(r'^---\n(.*?)\n---\n', re.DOTALL)
-ID_LINE      = re.compile(r'^id:\s*["\']?(\S+?)["\']?\s*$', re.MULTILINE)
+# One block rule for pkms-lint and pkms-ids (sprint-14 § B.1). An optional BOM,
+# LF or CRLF, a close on the last line with no line end, and an empty block.
+FRONTMATTER  = re.compile(
+    r"^\ufeff?---[ \t]*\r?\n(?:(.*?)\r?\n)??---[ \t]*(?:\r?\n|\Z)", re.DOTALL
+)
+# A top-level id line. The value is the source text of the scalar (§ B.1).
+ID_KEY_LINE  = re.compile(r"^(?:id|\"id\"|'id')[ \t]*:[ \t]*(.*?)[ \t]*\r?$", re.MULTILINE)
 ID_PATTERN   = re.compile(r'^[A-Z]-\d{4}$')
 ULID_PATTERN = re.compile(r'^[0-9A-HJKMNP-TV-Z]{26}$')
 
@@ -86,6 +93,67 @@ def strip_non_parseable(text: str) -> str:
     return text
 
 
+# --- Library contract, stable within 0.5.x (sprint-14 § B.1) -----------------
+
+def frontmatter_block(text: str) -> tuple[int, int] | None:
+    """The offsets of the text between the two `---` lines, or None.
+
+    An empty block gives (o, o), where o is the offset after the opening line.
+    """
+    m = FRONTMATTER.match(text)
+    if m is None:
+        return None
+    if m.group(1) is None:
+        opening = re.match(r"\ufeff?---[ \t]*\r?\n", text)
+        return (opening.end(), opening.end())
+    return (m.start(1), m.end(1))
+
+
+def _id_value(raw: str) -> str:
+    """The source text of an id scalar: one comment and one pair of quotes removed."""
+    if raw[:1] in ("'", '"'):
+        q = raw[0]
+        for i in range(1, len(raw)):
+            if raw[i] == q and re.fullmatch(r"[ \t]*(?:#.*)?", raw[i + 1:]):
+                raw = raw[: i + 1]
+                break
+    else:
+        comment = re.search(r"[ \t]#", raw)
+        if comment:
+            raw = raw[: comment.start()].rstrip(" \t")
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1]
+    return raw
+
+
+def note_id_spans(block: str) -> list[tuple[int, int, str]]:
+    """Each top-level id line: (line start, end after its line end, id value)."""
+    spans = []
+    for m in ID_KEY_LINE.finditer(block):
+        end = m.end()
+        if block.startswith("\n", end):
+            end += 1
+        spans.append((m.start(), end, _id_value(m.group(1))))
+    return spans
+
+
+def note_ids(block: str) -> list[str]:
+    """The id values of note_id_spans(block), in file order."""
+    return [value for _, _, value in note_id_spans(block)]
+
+
+def _block_text(text: str) -> str | None:
+    span = frontmatter_block(text)
+    return None if span is None else text[span[0]:span[1]]
+
+
+def _escape(text: str) -> str:
+    """Escape C0, DEL and C1 characters for a terminal (sprint-14 § E.4)."""
+    return re.sub(
+        r"[\x00-\x1f\x7f-\x9f]", lambda m: f"\\x{ord(m.group(0)):02x}", text
+    )
+
+
 @dataclass
 class IdStats:
     no_frontmatter: int = 0
@@ -121,15 +189,15 @@ def build_manifest(vault: Path, md_files: list[Path]) -> tuple[dict[str, str], I
             text = f.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        block = FRONTMATTER.match(text)
-        if not block:
+        block = _block_text(text)
+        if block is None:
             stats.no_frontmatter += 1
             continue
-        found = ID_LINE.search(block.group(1))
+        found = [value for value in note_ids(block) if value]
         if not found:
             stats.no_id += 1
             continue
-        key = found.group(1)
+        key = found[0]
         if key in manifest:
             stats.duplicates += 1
             stats.duplicate_detail.append((key, rel, manifest[key]))
@@ -143,7 +211,8 @@ def _encode_path(rel: str) -> str:
 
 
 def _canon_relpath(target: Path, from_file: Path) -> str:
-    return _encode_path(os.path.relpath(target, from_file.parent))
+    # A link path is POSIX on each platform: Windows relpath gives a backslash.
+    return _encode_path(Path(os.path.relpath(target, from_file.parent)).as_posix())
 
 
 def scan_file(file: Path, vault: Path, manifest: dict[str, str]) -> list[Issue]:
@@ -181,7 +250,7 @@ def scan_file(file: Path, vault: Path, manifest: dict[str, str]) -> list[Issue]:
             def_path, _ = defined[key]
             try:
                 resolved = (file.parent / def_path).resolve()
-                vault_rel = str(resolved.relative_to(vault.resolve()))
+                vault_rel = resolved.relative_to(vault.resolve()).as_posix()
             except (ValueError, OSError):
                 vault_rel = ""
             if vault_rel != manifest[key]:
@@ -334,17 +403,217 @@ def _apply_fixes(issues: list[Issue], text: str) -> str:
     return text
 
 
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
 def _atomic_write(file: Path, text: str) -> None:
-    tmp = file.with_suffix(file.suffix + ".tmp")
+    """Temp file with a random name, O_EXCL | O_NOFOLLOW, then os.replace (§ G.4)."""
+    data = text.encode("utf-8")
+    for _ in range(5):
+        tmp = file.with_name(f".pkms-lint-{secrets.token_hex(8)}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o644)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise OSError(f"no free temp name next to {file}")
     try:
-        tmp.write_text(text, encoding="utf-8")
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
         os.replace(tmp, file)
-    except Exception:
+    except BaseException:
         tmp.unlink(missing_ok=True)
         raise
 
 
-__version__ = "0.4.0"
+def _is_unsafe(path: Path) -> bool:
+    """True for a symbolic link or anything that is not a regular file."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return not stat.S_ISREG(st.st_mode)
+
+
+# --- The stored vault (sprint-14 § C). Library contract, stable within 0.5.x ---
+
+class StoredVaultError(Exception):
+    """vault.json exists and does not parse, or has a bad shape."""
+
+
+def stored_vault_file() -> Path:
+    """The path of vault.json. The file can be absent."""
+    if os.environ.get("PKMS_CONFIG_DIR"):
+        folder = Path(os.environ["PKMS_CONFIG_DIR"])
+    elif os.name == "nt" and os.environ.get("APPDATA"):
+        folder = Path(os.environ["APPDATA"]) / "pkms"
+    elif os.environ.get("XDG_CONFIG_HOME"):
+        folder = Path(os.environ["XDG_CONFIG_HOME"]) / "pkms"
+    else:
+        folder = Path.home() / ".config" / "pkms"
+    return folder / "vault.json"
+
+
+def read_stored_vault() -> Path | None:
+    """The stored vault, or None when vault.json is absent."""
+    path = stored_vault_file()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise StoredVaultError(str(exc)) from exc
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise StoredVaultError(str(exc)) from exc
+    if not (isinstance(data, dict) and data.get("schema") == 1
+            and isinstance(data.get("vault"), str)):
+        raise StoredVaultError('expected {"schema": 1, "vault": "<path>"}')
+    return Path(data["vault"])
+
+
+def write_stored_vault(vault: Path) -> None:
+    """Store the vault as an absolute, resolved path. The write is atomic."""
+    path = stored_vault_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    resolved = vault.expanduser().resolve()
+    _atomic_write(path, json.dumps({"schema": 1, "vault": str(resolved)}) + "\n")
+
+
+def _interactive() -> bool:
+    """The S12-9 guard. A prompt never runs without it (§ C.1)."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _stop(message: str) -> None:
+    typer.echo(message, err=True)
+    raise typer.Exit(2)
+
+
+def _ask(prompt: str) -> str | None:
+    """One line from the user. None at end of input. Ctrl-C goes to the caller."""
+    try:
+        return input(prompt)
+    except EOFError:
+        typer.echo("")
+        return None
+
+
+def resolve_vault(
+    arg: Path | None,
+    *,
+    tool: str,
+    may_prompt: bool,
+    refuse: Callable[[Path], str | None] | None = None,
+) -> tuple[Path, str]:
+    """Return (vault, source). Source is "argument", "stored" or "asked".
+
+    Stops with exit 2 (typer.Exit) when no vault resolves. A path that refuse()
+    rejects is never stored.
+    """
+    def refused(path: Path) -> str | None:
+        return refuse(path) if refuse is not None else None
+
+    if arg is not None:
+        vault = arg.expanduser().resolve()
+        message = refused(vault)
+        if message:
+            _stop(message)
+        return vault, "argument"
+
+    file = stored_vault_file()
+    try:
+        stored = read_stored_vault()
+    except StoredVaultError as exc:
+        _stop(f"error: {file} does not parse ({exc}). Fix or delete this file.")
+    gone = None
+    if stored is not None:
+        if stored.is_dir():
+            message = refused(stored)
+            if message:
+                _stop(message)
+            return stored, "stored"
+        gone = f"The stored vault {_escape(str(stored))} does not exist."
+
+    if not may_prompt:
+        if gone:
+            _stop(f"error: {gone}")
+        _stop(
+            "error: no vault given and no vault stored.\n"
+            f"       Run `{tool}` once in a terminal, or pass the vault path: {tool} ~/notes"
+        )
+    if gone:
+        typer.echo(gone)
+    for _ in range(3):
+        answer = _ask("No vault is stored yet. Type the path of your notes folder: ")
+        if answer is None or not answer.strip():
+            _stop("error: no vault given. Nothing was stored.")
+        candidate = Path(answer.strip()).expanduser().resolve()
+        if not candidate.is_dir():
+            typer.echo(f"{_escape(str(candidate))} is not a folder.")
+            continue
+        message = refused(candidate)
+        if message:
+            typer.echo(message)
+            continue
+        write_stored_vault(candidate)
+        typer.echo(f"Vault stored in {file} (pkms-ids and pkms-lint use it).")
+        return candidate, "asked"
+    _stop("error: three wrong answers. Nothing was stored.")
+    raise AssertionError("unreachable")
+
+
+def _read_index(path: Path, tool: str) -> dict[str, str]:
+    """A JSON object of strings, else exit 2 (sprint-14 § J.3, round 3: m6)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if not (isinstance(data, dict) and all(
+        isinstance(k, str) and isinstance(v, str) for k, v in data.items()
+    )):
+        _stop(f"error: {path} has an unknown index format. Update {tool}.")
+    return data
+
+
+MANIFEST_DRIFT = "MANIFEST_DRIFT"
+
+
+def manifest_drift(
+    vault: Path, md_files: list[Path], mdata: dict[str, str]
+) -> list[Issue]:
+    """Each manifest entry whose file does not carry its id (sprint-14 § J.3)."""
+    path_ids: dict[str, list[str]] = {}
+    id_paths: dict[str, list[str]] = {}
+    for f in md_files:
+        rel = f.relative_to(vault).as_posix()
+        try:
+            block = _block_text(f.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        ids = note_ids(block) if block is not None else []
+        path_ids[rel] = ids
+        if len(ids) == 1 and ids[0]:
+            id_paths.setdefault(ids[0], []).append(rel)
+    drift = []
+    for key, path in mdata.items():
+        if path_ids.get(path) == [key]:
+            continue
+        found = id_paths.get(key, [])
+        new_path = found[0] if len(found) == 1 else None
+        drift.append(Issue(MANIFEST_DRIFT, key, vault / path, path, new_path, kind="manifest"))
+    return drift
+
+
+def _index_text(mdata: dict[str, str]) -> str:
+    """The index format of sprint-14 § E.3: sorted path order, indent 2."""
+    ordered = dict(sorted(mdata.items(), key=lambda kv: (kv[1], kv[0])))
+    return json.dumps(ordered, indent=2, ensure_ascii=False) + "\n"
+
+
+__version__ = "0.5.0"
 
 app = typer.Typer(help="Find broken links in a Markdown vault.")
 
@@ -357,7 +626,9 @@ def _version_callback(value: bool) -> None:
 
 @app.command()
 def main(
-    vault: Path = typer.Argument(..., help="Vault root directory"),
+    vault: Optional[Path] = typer.Argument(
+        None, help="Vault root directory (default: the stored vault)"
+    ),
     manifest: Optional[Path] = typer.Option(
         None, "--manifest", help="Manifest path (default: <vault>/.pkms-index.json)"
     ),
@@ -374,7 +645,9 @@ def main(
         help="Print the version and exit"
     ),
 ) -> None:
-    vault = vault.resolve()
+    vault, vault_source = resolve_vault(
+        vault, tool="pkms-lint", may_prompt=_interactive() and not json_out
+    )
     if not vault.is_dir():
         typer.echo(f"Error: vault '{vault}' is not a directory", err=True)
         raise typer.Exit(2)
@@ -383,25 +656,50 @@ def main(
     scanned, stats = build_manifest(vault, md_files)
 
     mdata: dict[str, str]
+    manifest_file: Path | None = None
     if manifest is not None:
+        manifest_file = manifest.absolute()
         manifest_path = manifest.resolve()
         if not manifest_path.is_file():
             typer.echo(f"Error: manifest '{manifest_path}' not found", err=True)
             raise typer.Exit(2)
-        mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+        mdata = _read_index(manifest_path, "pkms-lint")
         manifest_source = "explicit"
         index_label = f"index: {manifest_path}"
+        manifest_name = str(manifest_path)
     elif (vault / ".pkms-index.json").is_file():
-        mdata = json.loads((vault / ".pkms-index.json").read_text(encoding="utf-8"))
+        manifest_file = vault / ".pkms-index.json"
+        mdata = _read_index(manifest_file, "pkms-lint")
         manifest_source = "file"
         index_label = "index: .pkms-index.json"
+        manifest_name = ".pkms-index.json"
     else:
         mdata = scanned
         manifest_source = "scan"
         index_label = "index: built by scan (no .pkms-index.json)"
+        manifest_name = ""
+    # --fix may rewrite the manifest: never through a link (sprint-14 § G.4 item 5).
+    if fix and manifest_file is not None and _is_unsafe(manifest_file):
+        _stop(
+            f"error: {manifest_file} is a symbolic link (or not a regular file). "
+            "pkms-lint does not write through it. Nothing was written."
+        )
+
+    drift: list[Issue] = []
+    if manifest_source != "scan":
+        drift = manifest_drift(vault, md_files, mdata)
+        # The disk wins for the rest of the run, also without --fix.
+        for issue in drift:
+            if issue.new is None:
+                del mdata[issue.key]
+            else:
+                mdata[issue.key] = issue.new
 
     if not json_out:
-        typer.echo(f"pkms-lint {__version__} — {len(md_files)} files — {index_label}")
+        source_label = "" if vault_source == "argument" else f"vault: {vault_source} — "
+        typer.echo(
+            f"pkms-lint {__version__} — {len(md_files)} files — {source_label}{index_label}"
+        )
 
     rel_paths = [f.relative_to(vault).as_posix() for f in md_files]
     all_issues: list[Issue] = []
@@ -437,18 +735,27 @@ def main(
                 _atomic_write(file, new_text)
                 for i in fixable:
                     fixed.add((i.file, i.key))
+        # A moved entry gets its new path; an entry on no file is removed.
+        if drift and manifest_file is not None:
+            _atomic_write(manifest_file, _index_text(mdata))
+            for i in drift:
+                fixed.add((i.file, i.key))
 
     counts = {
         STALE_PATH: 0, MISSING_DEF: 0, UNKNOWN_ID: 0,
         UNDEFINED_REF: 0, BROKEN_WIKILINK: 0, AMBIGUOUS_WIKILINK: 0,
+        MANIFEST_DRIFT: len(drift),
     }
     for issue in all_issues:
         counts[issue.failure] += 1
 
+    def rel_of(issue: Issue) -> str:
+        return issue.old if issue.kind == "manifest" else issue.file.relative_to(vault).as_posix()
+
     if json_out:
         findings = [
             {
-                "file": issue.file.relative_to(vault).as_posix(),
+                "file": rel_of(issue),
                 "kind": issue.kind,
                 "key": issue.key,
                 "failure": issue.failure,
@@ -460,7 +767,7 @@ def main(
                 "embed": issue.embed,
                 "fixed": (issue.file, issue.key) in fixed,
             }
-            for issue in all_issues
+            for issue in drift + all_issues
         ]
         typer.echo(json.dumps({
             "tool": "pkms-lint",
@@ -488,8 +795,17 @@ def main(
             ],
         }, indent=2))
     else:
-        if by_file:
+        if by_file or drift:
             typer.echo("")
+        if drift:
+            typer.echo(_escape(manifest_name))
+            for issue in drift:
+                target = f"disk: {_escape(issue.new)}" if issue.new else "on no file"
+                tag = "  [fixed]" if (issue.file, issue.key) in fixed else ""
+                typer.echo(
+                    f"  MANIFEST_DRIFT  {_escape(issue.key)}  index: {_escape(issue.old)}"
+                    f"  →  {target}{tag}"
+                )
         for file, issues in by_file.items():
             typer.echo(file.relative_to(vault).as_posix())
             for issue in issues:
@@ -517,7 +833,8 @@ def main(
 
     if not json_out:
         fixed_count = len(fixed)
-        fixable_total = counts[STALE_PATH] + counts[MISSING_DEF]
+        # A drift fix is in `fixed` too, so drift counts as fixable (QA m1).
+        fixable_total = counts[STALE_PATH] + counts[MISSING_DEF] + counts[MANIFEST_DRIFT]
         skipped = (
             fixable_total - fixed_count + counts[UNKNOWN_ID] + counts[UNDEFINED_REF]
         )
@@ -529,6 +846,8 @@ def main(
             f"         {counts[BROKEN_WIKILINK]} BROKEN_WIKILINK · "
             f"{counts[AMBIGUOUS_WIKILINK]} AMBIGUOUS_WIKILINK"
         )
+        if drift:
+            summary += f" · {len(drift)} MANIFEST_DRIFT"
         if fix or dry_run:
             summary += f"  ({fixed_count} fixed, {skipped} skipped)"
         typer.echo(summary)
@@ -542,7 +861,7 @@ def main(
 
     # The exit code reads findings alone. Never add all_notices here:
     # a notice that fails a CI job breaks the README § Exit codes contract.
-    if all_issues:
+    if all_issues or drift:
         raise typer.Exit(1)
 
 

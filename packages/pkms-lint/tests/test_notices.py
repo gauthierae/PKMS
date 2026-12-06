@@ -171,5 +171,5 @@ def test_notices_sort_by_file_then_line(run, tmp_path):
     ]
 
 
-def test_the_version_is_0_4_0():
-    assert pkms_lint.__version__ == "0.4.0"
+def test_the_version_is_0_5_0():
+    assert pkms_lint.__version__ == "0.5.0"

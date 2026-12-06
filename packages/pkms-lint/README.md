@@ -25,14 +25,21 @@ Requires Python 3.11 or later. The only dependency is [Typer](https://typer.tian
 ```sh
 pkms-lint ~/my-vault                 # human-readable report
 pkms-lint ~/my-vault --json          # machine-readable report
-pkms-lint ~/my-vault --fix           # repair the two fixable kinds
+pkms-lint ~/my-vault --fix           # repair the fixable kinds
 pkms-lint ~/my-vault --fix --dry-run # show the repairs, write nothing
+pkms-lint                            # the stored vault (see below)
 ```
+
+**The vault argument is optional.** With no argument, `pkms-lint` uses the vault that `pkms-ids` stored
+in `vault.json` (`~/.config/pkms/`, `%APPDATA%\pkms\` on Windows, or `$PKMS_CONFIG_DIR`). The first line
+of the report then says `vault: stored`. With no stored vault and a terminal, it asks for the path and
+stores it. With no terminal (or with `--json`) it never asks: it stops with exit 2. An explicit vault
+argument always wins and is never stored.
 
 Example output:
 
 ```
-pkms-lint 0.4.0 — 5 files — index: built by scan (no .pkms-index.json)
+pkms-lint 0.5.0 — 5 files — index: built by scan (no .pkms-index.json)
 
 notes/index.md
   2  BROKEN_WIKILINK      Ghost note  did you mean: notes/Ghost notes.md
@@ -54,6 +61,14 @@ Summary: 0 STALE_PATH · 0 MISSING_DEF · 0 UNKNOWN_ID · 0 UNDEFINED_REF ·
 | `STALE_PATH` | The definition points somewhere other than the indexed path | `[K-0001]: old/note.md` while the index says `new/note.md` | **yes** |
 | `MISSING_DEF` | An inline reference whose key is indexed but undefined in the file | `[text][K-0001]` with no `[K-0001]: …` line | **yes** |
 | `UNKNOWN_ID` | The key looks like an id but is absent from the index | `[text][K-9999]` with no such entry | no |
+| `MANIFEST_DRIFT` | An index entry whose file does not carry its id | the index says `b.md`, the note moved to `sub/b.md` | **yes** when one file carries the id |
+
+**`MANIFEST_DRIFT`.** With an index file, each entry must point to a scanned file whose frontmatter holds
+exactly that id. When the note moved, the report gives the new path; when no file carries the id, it
+says `on no file`. The disk wins for the rest of the run, so a link to a moved note is not reported as
+`STALE_PATH`. `--fix` rewrites the index: a moved entry gets its new path, an entry on no file goes.
+**This is the only time `pkms-lint` writes the index.** It never writes through a symbolic link.
+An index that is not a JSON object of strings (a format of a later version) stops it with exit 2.
 
 A reference key that **has** a definition is correct Markdown and is never reported. `[docs][python-docs]`
 with a matching `[python-docs]: https://…` line stays silent.
@@ -121,7 +136,7 @@ the first one only.
 |---|---|
 | 0 | The run completed and found nothing to report |
 | 1 | The run completed and reported at least one finding |
-| 2 | Usage error: the vault is not a directory, or an explicit `--manifest` path does not exist |
+| 2 | Usage error: the vault is not a directory, no vault is given or stored, `vault.json` does not parse, an explicit `--manifest` path does not exist, the index has an unknown format, or `--fix` meets a linked index |
 
 Exit 1 on findings makes the tool usable in a pre-commit hook or a CI job. A notice never changes the
 exit code. A run with notices and no findings exits 0.
@@ -185,13 +200,25 @@ Any folder whose name starts with a dot, plus `node_modules` and `logseq/bak`. T
 note you deleted still exists inside `.trash/`, and Logseq keeps a backup of every edit under
 `logseq/bak/`. Scanning either would let a deleted note resolve a link and report it as healthy.
 
+## For other modules
+
+`pkms-ids` imports these names. They are a library contract, stable within one minor version:
+
+- `discover_files(vault)`: the file rule of *Skipped folders*, sorted.
+- `frontmatter_block(text)`, `note_id_spans(block)`, `note_ids(block)`: the block rule (an optional BOM,
+  LF or CRLF, a close on the last line, an empty block) and the id reader. The id is the source text of
+  the value, never the typed YAML value: `id: 0123` is `0123`.
+- `INLINE_REF`, `DEFINITION`, `strip_non_parseable(text)`: the link regexes and the code mask.
+- `stored_vault_file()`, `read_stored_vault()`, `write_stored_vault(vault)`,
+  `resolve_vault(arg, *, tool, may_prompt, refuse=None)`: the stored vault.
+
 ## License
 
 MIT. See [LICENSE](https://github.com/gauthierae/PKMS/blob/main/LICENSE).
 
 ## About
 
-`pkms-lint` is the first released module of PKMS, a set of local-first tools for maintaining a Markdown
-vault readable by a human and by a language model alike. The other modules are not released yet.
+`pkms-lint` is the first released module of PKMS: local-first tools that keep a Markdown vault readable
+by a human and by a language model. The second module is `pkms-ids`.
 
 Source and issues: https://github.com/gauthierae/PKMS
